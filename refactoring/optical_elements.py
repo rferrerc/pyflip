@@ -180,6 +180,7 @@ class DiffOpticalSystem(nn.Module):
             elif element.optic_type == 'image':
                 phasor = element(phasor,broadbandwavefront.npixels,oversample=self.oversample)
             elif element.optic_type == 'detector':
+                self.total_psf_intensity = (phasor.abs() ** 2 * broadbandwavefront.wl_weights.view(-1, 1, 1)).sum()
                 detector_image = element(phasor, broadbandwavefront)
 
         return detector_image
