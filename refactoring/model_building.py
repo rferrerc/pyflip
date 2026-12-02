@@ -210,7 +210,7 @@ def generate_STPSF_model_params(stpsf_instrument, spec_type='A1V', catalog_spec=
     else:
         return None
 
-def assemble_JWST_NIRCam_coron(data_dir,num_det_px,psf_pixel_scale=0.062424185,diameter = 6.603464, DEVICE='cuda', fpm_file=None):
+def assemble_JWST_NIRCam_coron(data_dir,num_det_px,psf_pixel_scale=0.062424185,diameter = 6.603464, DEVICE='cuda', fpm_file=None, mount=False):
     """
     Assemble a FLIP NIRCam coron model, given some model parameters.
     Again, quite hard coded:
@@ -223,6 +223,7 @@ def assemble_JWST_NIRCam_coron(data_dir,num_det_px,psf_pixel_scale=0.062424185,d
         sample, and its sample spacing on the sky `d_arcsec`. It has no mount (ND squares, holder).
         data/coron_conjugate_masks has MASK335R_smooth_593.npz (stpsf's profile) and MASK335R_real_593.npz, both at a
         mask scale of 593.336 um/arcsec.
+    - mount: with fpm_file, also apply the mount (ND squares, holder) of the STPSF mask in data_dir.
     """
     
     # Set up physical model for the observation being optimized on: load mask designs, known aberrations, etc.
@@ -267,7 +268,7 @@ def assemble_JWST_NIRCam_coron(data_dir,num_det_px,psf_pixel_scale=0.062424185,d
     else:
         mask_file = np.load(fpm_file)
         NIRCam_FPM = BabinetImageOptic(mask_file['conjugate_mask'], arcsec2rad(float(mask_file['d_arcsec'])), wlen_weights[0].cpu().numpy(), true_pixel_scale, npixels,
-                                       name='NIRCam coron focal plane mask', device=DEVICE)
+                                       mount=fpm if mount else None, name='NIRCam coron focal plane mask', device=DEVICE)
     NIRCam_Lyot = DiffPupilOptic(name='NIRCamLyotstop',opd=nircam_OPD, amplitude=lyot)
 
     # Big TODO:
