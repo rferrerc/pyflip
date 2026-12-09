@@ -74,6 +74,8 @@ optimizer_argument = [
         {'params': star_position, 'lr': 4e-8},
         {'params': detector_flats, 'lr': 4e-6}
     ]
+if diffnircam.axial_displacement.dz.requires_grad:
+    optimizer_argument.append({'params': [diffnircam.axial_displacement.dz], 'lr': 5e-6})
 
 optimizer = torch.optim.AdamW(optimizer_argument, weight_decay=0.0)
 

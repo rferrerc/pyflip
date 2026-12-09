@@ -3,7 +3,7 @@ import torch
 import numpy as np 
 from model_classes import OPDOffsetModule, LearnableGaussianBlur,FlatFieldingModule, DetSubPixShift,ShiftModule
 from dl_utils import crop_to, partial_MFT, shift_image_subpixel
-from util import mft_matrix, mft
+from util import mft_matrix, mft, centred_axis
 import sys 
 
 class DiffOpticalElement(nn.Module):
@@ -18,13 +18,55 @@ class DiffOpticalElement(nn.Module):
         pass
 
 
+class AxialDisplacement(nn.Module):
+    """Axial displacement of a focal plane mask, as optical path differences on the pupils around it.
+
+    Moving the mask by dz is equivalent to adding -dz q to the OPD of the pupil before it and +dz q to the OPD of
+    the pupil after it, with q = r^2 / (2 F^2) (paraxial Fresnel in ABCD form).
+
+    Parameters
+    ----------
+    dz : float
+        Displacement [m], positive in the direction of propagation.
+    focal_length : float
+        Focal length F [m] of the focus the mask sits at.
+    pixel_scale : float
+        Pupil sampling [m].
+    npixels : int
+        Number of pupil samples.
+    offset : float
+        Optical axis position relative to the array centre (npixels - 1) / 2 [samples]:
+        0 for BabinetImageOptic, 0.5 for DiffImageOptic.
+    fit : bool
+        Fit dz.
+
+    Attributes
+    ----------
+    dz : torch.nn.Parameter
+        Displacement [m].
+    q : torch.Tensor
+        r^2 / (2 F^2), shape (npixels, npixels).
+    """
+    def __init__(self, dz, focal_length, pixel_scale, npixels, offset=0., fit=False, device='cuda'):
+        super().__init__()
+        x = centred_axis(npixels, pixel_scale, offset)
+        q = (x[:, None]**2 + x[None, :]**2) / (2 * focal_length**2)
+        self.register_buffer('q', q.to(torch.float32).to(device))
+        self.dz = nn.Parameter(torch.tensor(float(dz), device=device), requires_grad=fit)
+
+    def forward(self):
+        return self.dz * self.q
+
+
 class DiffPupilOptic(DiffOpticalElement):
-    def __init__(self,name=None, opd=None, amplitude=None,wfe_offsets=None):
+    def __init__(self,name=None, opd=None, amplitude=None,wfe_offsets=None, axial_displacement=None, axial_sign=1.):
         super().__init__()
         self.name = name
         self.amplitude = amplitude
         self.opd = opd
         self.optic_type = 'pupil'
+        self.axial_displacement = axial_displacement
+        self.axial_sign = axial_sign
         if wfe_offsets is None: 
             self.wfe_offsets = OPDOffsetModule(opd.shape[-2], opd.shape[-1])
         else:
@@ -40,6 +82,8 @@ class DiffPupilOptic(DiffOpticalElement):
 
         # Through OPD
         layer = self.wfe_offsets(self.opd)
+        if self.axial_displacement is not None:
+            layer = layer + self.axial_sign * self.axial_displacement()
         wfe = torch.exp(1j * layer.unsqueeze(0) * 2 * np.pi / wls.unsqueeze(1).unsqueeze(2))
         phasors = phasors * wfe
     
