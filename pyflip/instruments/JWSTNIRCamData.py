@@ -4,7 +4,7 @@ import astropy.io.fits as fits
 import numpy as np 
 import torch.nn.functional as F
 import torch.nn as nn
-from pyflip.optical_elements import DiffPupilOptic, DiffImageOptic, DiffDetector, DiffOpticalSystem
+from pyflip.optical_elements import DiffPupilOptic, DiffImageOptic, DiffDetector, DiffOpticalSystem, AxialDisplacement, BabinetImageOptic
 import astropy.units as u 
 import os 
 import json
@@ -369,5 +369,118 @@ def assemble_JWST_NIRCam_coron(data_dir,num_det_px,psf_pixel_scale=0.062424185,d
     NIRCam_detector = DiffDetector(prop_args,shift_x=subpix_x, shift_y=subpix_y, name='NIRCamdetector')
 
     JWST_NIRCam = DiffOpticalSystem(name='JWSTNIRCamcoron',optical_element_list=[JWST_primary, NIRCam_FPM, NIRCam_Lyot, NIRCam_detector])
+
+    return JWST_NIRCam
+
+
+# Test NIRCam class for including axial vertical displacements in the optics
+# Example use:
+# if diffnircam.axial_displacement.dz.requires_grad:
+#     optimizer_argument.append({'params': [diffnircam.axial_displacement.dz], 'lr': 5e-6})
+
+def assemble_JWST_NIRCam_coron_wAxDisp(data_dir,num_det_px,psf_pixel_scale=0.062424185,diameter = 6.603464, DEVICE='cuda', fpm_file=None, mount=False,
+                               fpm_dz=0., fit_fpm_dz=False, ote_focal_length=131.4):
+    """
+    Assemble a FLIP NIRCam coron model, given some model parameters.
+
+    Same as above, except this is a test function to include axial displacement of the focal plane mask (see docstring below).
+
+    Again, quite hard coded:
+    - data_dir must be where the data is, and the folder structure must follow what 'generate_STPSF_model_params' generates.
+        This argument must be the same as folder_to_save in the function above. 
+    - psf_pixel_scale: Must match the STPSF model: 0.062424185 if channel == 'long'; half of that if 'short'.
+        TODO: Clean this up to get pixel scale automtically from STPSF insturment, maybe with a wrapper 
+    - fpm_file: focal plane mask file (.npz) applied through Babinet's principle (BabinetImageOptic) in place of the STPSF
+        mask in data_dir. It holds `conjugate_mask`, 1 - transmission on a square grid with the optical axis on the centre
+        sample, and its sample spacing on the sky `d_arcsec`. It has no mount (ND squares, holder).
+        data/coron_conjugate_masks has MASK335R_smooth_593.npz (stpsf's profile) and MASK335R_real_593.npz, both at a
+        mask scale of 593.336 um/arcsec.
+    - mount: with fpm_file, also apply the mount (ND squares, holder) of the STPSF mask in data_dir.
+    - fpm_dz: axial displacement of the focal plane mask [mm], in the image space of the OTE (ote_focal_length); applied as
+        -dz r^2 / (2 F^2) on the primary's OPD and +dz r^2 / (2 F^2) on the Lyot stop's (AxialDisplacement).
+    - fit_fpm_dz: fit fpm_dz (instrument.axial_displacement.dz, metres) instead of holding it fixed.
+    - ote_focal_length: OTE effective focal length [m] that fpm_dz refers to.
+    """
+    
+    # Set up physical model for the observation being optimized on: load mask designs, known aberrations, etc.
+    DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    wf_npix = 1024
+    psf_npix = num_det_px
+    psf_pixel_scale = psf_pixel_scale # arcsec/pixel, default value in LW channel
+
+    aperture, lyot, fpm, nircam_OPD, wlen_weights, sampledWFEs = load_model_data(data_dir)
+
+    aperture = torch.FloatTensor(aperture.copy()).to(DEVICE)[None]
+
+    nircam_OPD = torch.tensor(nircam_OPD, dtype=torch.float32).to(DEVICE)[None]
+    lyot = torch.FloatTensor(lyot).to(DEVICE)[None]
+    fpm = torch.FloatTensor(fpm).to(DEVICE)[None]
+    wlen_weights = torch.FloatTensor(wlen_weights).to(DEVICE)
+
+    sampledWFEs = torch.from_numpy(sampledWFEs.copy()).float()
+    sampledWFEs = F.interpolate(sampledWFEs[:, None], size=(wf_npix, wf_npix), mode='bilinear').squeeze()
+    entrance_OPD = sampledWFEs.contiguous().to(DEVICE)
+    
+    # Set up the propagation model parameters
+    shift = [0.0, 0.0]
+    pixel = True
+    focal_length = None
+    npixels = 1024
+    inverse = False
+    true_pixel_scale = diameter / npixels
+    psf_pixel_scale_arcsec = psf_pixel_scale
+    psf_pixel_scale = arcsec2rad(psf_pixel_scale)
+    prop_args = (npixels, wlen_weights[0], true_pixel_scale, psf_npix, psf_pixel_scale, focal_length, shift, pixel, inverse)
+
+    # Now, build each element in the JWST/NIRCam optical train
+    # 1. JWST primary: transmission is JWST mirrors, OPD is STPSF-processed WFE measurement.
+    # 2. NIRCam FPM: Focal plane mask. Wavelength-dependent pixel-scale coronagraph transmission. Image plane
+    # 3. NIRCam Lyot: Transmission is Lyot stop, OPD is NIRCam wavelength-dependent OPD 
+    # 4. NIRCam detector: Projects onto detector with MFT, and applies shifts, BFE, flat fields, etc.
+
+    axial_displacement = AxialDisplacement(fpm_dz * 1e-3, ote_focal_length, true_pixel_scale, npixels, offset=0.5 if fpm_file is None else 0.,
+                                           fit=fit_fpm_dz, device=DEVICE)
+    JWST_primary = DiffPupilOptic(name='JWSTPrimary',opd=entrance_OPD, amplitude=aperture, axial_displacement=axial_displacement, axial_sign=-1.)
+    if fpm_file is None:
+        NIRCam_FPM = DiffImageOptic(name='NIRCam coron focal plane mask',amplitude=fpm)
+    else:
+        mask_file = np.load(fpm_file)
+        # Use Babinet trick
+        NIRCam_FPM = BabinetImageOptic(mask_file['conjugate_mask'], arcsec2rad(float(mask_file['d_arcsec'])), wlen_weights[0].cpu().numpy(), true_pixel_scale, npixels,
+                                       mount=fpm if mount else None, name='NIRCam coron focal plane mask', device=DEVICE)
+    NIRCam_Lyot = DiffPupilOptic(name='NIRCamLyotstop',opd=nircam_OPD, amplitude=lyot, axial_displacement=axial_displacement, axial_sign=1.)
+
+    # Big TODO:
+    # Now, our detector model applies a sub-pixel shift to align the center of the coronagraph in the 
+    # PSF model with the center of the coronagraph in the image data. The integer pixel shift is already
+    # "applied" by the dl_utils.load_and_crop_data function, which crops the data so that the center of
+    # the coronagraph is as close as possible to the center of the Npix x Npix array, up to an integer number
+    # of pixels. We don't want to interpolate our data to avoid artifacts, so the last "sub-pixel" shifting/interpolation
+    # must be done in our model.
+
+    # This sub-pixel shift is coronagraph and filter dependent; so we read-in the instrument configuration file 
+    # to know what instrument/filter we are using, and perform the corresponding sub-pixel shift, hoping that the
+    # integer-pixel shift (cropping the data) was done correctly.
+
+    # Right now this is hardcoded and only for a couple of filters, so ideally in the future we make both this routine and the cropping-the-data
+    # routine more flexible e.g. with Jarron's shifts. We should also test this more rigorously at some point,
+    # since now it is ignoring e.g. the filter differences in the MASKLWB_NARROW configuration.
+
+    # It is not terribly important for detection, but we definitely will need to refine this for accurate astrometry.
+
+    with open(os.path.join(data_dir, 'instrument_config.json'), "r") as f:
+        inst_properties = json.load(f)
+
+    subpix_x, subpix_y =  0.,0.
+
+    if inst_properties['image_mask'] == 'MASK335R' and inst_properties['filter'] == 'F444W':
+        subpix_x, subpix_y = -0.12,-0.11
+    elif inst_properties['image_mask'] == 'MASKLWB':
+        subpix_x, subpix_y = 0.33,-0.11 # Based on F410M if I remember correctly, but should double check
+
+    NIRCam_detector = DiffDetector(prop_args,shift_x=subpix_x, shift_y=subpix_y, name='NIRCamdetector')
+
+    JWST_NIRCam = DiffOpticalSystem(name='JWSTNIRCamcoron',optical_element_list=[JWST_primary, NIRCam_FPM, NIRCam_Lyot, NIRCam_detector])
+    JWST_NIRCam.axial_displacement = axial_displacement # Only for tracking
 
     return JWST_NIRCam
