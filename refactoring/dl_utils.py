@@ -229,6 +229,53 @@ def shift_image_subpixel(image: torch.Tensor, shift_x: float = -0.12, shift_y: f
 
     return shifted_image.squeeze(0) if shifted_image.size(0) == 1 else shifted_image
 
+reference_psf_intensity_outside_window = {'F250M': 1.30e-4, 'F300M': 1.30e-4, 'F356W': 1.38e-4, 'F410M': 1.57e-4, 'F444W': 1.78e-4}
+
+def intensity_outside_window(psf_model, instrument, wavefront):
+    """
+    PSF intensity that falls outside the detector window, per unit of starlight after the telescope aperture.
+
+    By Parseval, the intensity after the Lyot stop (instrument.total_psf_intensity) is the PSF intensity over the
+    whole image plane; the intensity inside the window is the sum of psf_model without its flat field and flux factors.
+
+    Parameters
+    ----------
+    psf_model : Tensor
+        Output of instrument(wavefront).
+    instrument : DiffOpticalSystem
+    wavefront : BroadbandWavefront
+
+    Returns
+    -------
+    outside : Tensor
+        Intensity outside the detector window.
+    """
+    flat = instrument.optical_system.NIRCamdetector.detector_flat_field.grid
+    flux = (wavefront.flux_correction.data * wavefront.peak_flux).detach()
+    return instrument.total_psf_intensity - (psf_model / flat).sum() / flux
+
+def total_psf_intensity_loss(psf_model, instrument, wavefront, reference, max_factor=2.):
+    """
+    Loss on the PSF intensity outside the detector window: relu(outside / reference - max_factor)^2.
+    It is zero while the model puts at most max_factor times the reference outside the window.
+
+    Parameters
+    ----------
+    psf_model, instrument, wavefront :
+        See intensity_outside_window.
+    reference : float or Tensor
+        intensity_outside_window of the model before the OPDs are fitted, e.g. reference_psf_intensity_outside_window[filter]:
+        MASK335R, an 80 px detector window and the star on the coronagraph center.
+    max_factor : float
+        Largest allowed intensity outside the window, as a multiple of reference.
+
+    Returns
+    -------
+    loss : Tensor
+    """
+    outside = intensity_outside_window(psf_model, instrument, wavefront)
+    return torch.relu(outside / reference - max_factor) ** 2
+
 def total_variation_loss(img):
     # Compute the total variation loss, for smoothness
     horizontal_diff = img[:, 1:, :] - img[:, :-1, :]

@@ -4,6 +4,7 @@ from optimization_handlers import default_stages
 import torch.nn as nn
 import torch 
 from dl_utils import load_model_data, load_and_crop_data, inject_fake_planets, hardcoded_match_flux,track_SNR
+from dl_utils import total_psf_intensity_loss, reference_psf_intensity_outside_window
 import numpy as np
 import tqdm
 import torch.nn.functional as F
@@ -116,6 +117,10 @@ sci = torch.from_numpy(sci).to(DEVICE)
 ####### RUN OPTIMIZATION
 sci_loss_weight = 0.005 # How much to weigh down the loss function when evaluating on science target relative to reference target; essentially make optimization slower
 
+total_psf_intensity_weight = 0.
+max_factor = 2.
+outside_reference = reference_psf_intensity_outside_window['F444W']
+
 measure_SNR_every = 300 # measure the SNR of the fake planet(s) every how many iterations 
 
 stage_cutoffs = [600, 3500, 5500, 6100, 11000] # Iterations separating stage 1.1, 1.2, 1.3, 2.1 and 2.2 in our default stage framework
@@ -144,6 +149,8 @@ for i in tbar:
 
     # At this step, we can add some regularization to the loss function if we want. E.g., smoothness or whatever
     # Otherwise, continue to backpropagation and parameter update
+    if stage_cutoffs[0] < i < stage_cutoffs[2] and total_psf_intensity_weight > 0:
+        loss = loss + total_psf_intensity_weight * total_psf_intensity_loss(PSF, diffnircam, wavefront_broad, outside_reference, max_factor)
 
     # Backpropagate loss function, populate parameter gradients
     loss.backward()
